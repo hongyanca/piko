@@ -1,3 +1,4 @@
+import { isEntityParseError, markdownToTelegramHtml } from "./html";
 import { Bot, GrammyError, InputFile } from "grammy";
 import type { InputRichMessage } from "grammy/types";
 import type { MessageAttachment } from "../../../shared/chat";
@@ -89,10 +90,28 @@ export class TelegramApi implements TelegramTransport {
 
   async send(chatId: string, text: string, rich: boolean, buttons?: TelegramKeyboard): Promise<string> {
     const options = markup(buttons);
-    const message = await telegramRequest<{ message_id: number }>(() => rich
-      ? this.bot.api.sendRichMessage(chatId, { markdown: text }, options, this.signal)
-      : this.bot.api.sendMessage(chatId, text, { ...options, link_preview_options: { is_disabled: true } }, this.signal), this.controller.signal);
-    return String(message.message_id);
+    if (rich) {
+      const message = await telegramRequest<{ message_id: number }>(
+        () => this.bot.api.sendRichMessage(chatId, { markdown: text }, options, this.signal),
+        this.controller.signal,
+      );
+      return String(message.message_id);
+    }
+    const base = { ...options, link_preview_options: { is_disabled: true } };
+    try {
+      const message = await telegramRequest<{ message_id: number }>(
+        () => this.bot.api.sendMessage(chatId, markdownToTelegramHtml(text), { ...base, parse_mode: "HTML" }, this.signal),
+        this.controller.signal,
+      );
+      return String(message.message_id);
+    } catch (error) {
+      if (!isEntityParseError(error)) throw error;
+      const message = await telegramRequest<{ message_id: number }>(
+        () => this.bot.api.sendMessage(chatId, text, base, this.signal),
+        this.controller.signal,
+      );
+      return String(message.message_id);
+    }
   }
 
   async sendRich(chatId: string, content: InputRichMessage): Promise<string> {
@@ -123,9 +142,21 @@ export class TelegramApi implements TelegramTransport {
   }
 
   async edit(chatId: string, messageId: string, text: string, rich: boolean, buttons?: TelegramKeyboard): Promise<void> {
+    const base = { link_preview_options: { is_disabled: true }, ...markup(buttons) };
     try {
-      await telegramRequest(() => this.bot.api.editMessageText(chatId, Number(messageId), rich ? { markdown: text } : text,
-        { link_preview_options: { is_disabled: true }, ...markup(buttons) }, this.signal), this.controller.signal);
+      if (rich) {
+        await telegramRequest(() => this.bot.api.editMessageText(chatId, Number(messageId), { markdown: text },
+          base, this.signal), this.controller.signal);
+      } else {
+        try {
+          await telegramRequest(() => this.bot.api.editMessageText(chatId, Number(messageId), markdownToTelegramHtml(text),
+            { ...base, parse_mode: "HTML" }, this.signal), this.controller.signal);
+        } catch (error) {
+          if (!isEntityParseError(error)) throw error;
+          await telegramRequest(() => this.bot.api.editMessageText(chatId, Number(messageId), text,
+            base, this.signal), this.controller.signal);
+        }
+      }
     } catch (error) {
       if (error instanceof GrammyError && error.error_code === 400 && /message is not modified/i.test(error.description)) return;
       throw error;

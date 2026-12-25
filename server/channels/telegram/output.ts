@@ -38,7 +38,7 @@ export function splitReply(text: string, limit = TELEGRAM_PLAIN_LIMIT, preserveF
 
 export class TelegramReply {
   private readonly messages: { id: string; text: string; rich: boolean }[] = [];
-  private richSupported = true;
+  private richSupported = false;
   constructor(private readonly api: TelegramTransport, private readonly chatId: string,
     private readonly render: TelegramRenderMode = "markdown") {}
 
