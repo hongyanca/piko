@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { AgentDoc, configure, defineDoc, defineDocFamily, type Agent, type ConversationId, type Harness, type Tx } from "@earendil-works/pi-durable";
+import { AgentDoc, ROOT_CONVERSATION_ID, configure, defineDoc, defineDocFamily, type Agent, type ConversationId, type Harness, type Tx } from "@earendil-works/pi-durable";
 import type { SqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite";
-import { ASSISTANT_DESCRIPTION_LIMIT, ASSISTANT_EMOJIS, ASSISTANT_INSTRUCTIONS_LIMIT, ASSISTANT_NAME_LIMIT, type AssistantListItem, type AssistantDraft, type AssistantSummary, type AssistantDetail } from "../../shared/assistants";
-import { archiveTasksForOwner } from "./tasks/documents";
+import { ASSISTANT_DESCRIPTION_LIMIT, DEFAULT_ASSISTANT_AVATAR, isAssistantAvatarId, ASSISTANT_INSTRUCTIONS_LIMIT, ASSISTANT_NAME_LIMIT, type AssistantListItem, type AssistantDraft, type AssistantSummary, type AssistantDetail } from "../../shared/assistants";
+import { stageTasksForDeletedOwner, TaskDefinitions } from "./tasks/documents";
 import { readChatActivity } from "./chat-activity";
 import { latestChatReply } from "./chat-reply";
 import { assistantScope } from "./background";
@@ -36,9 +36,9 @@ export function validateAssistantDraft(value: unknown): AssistantDraft {
   if (typeof input.name !== "string" || !input.name.trim() || input.name.length > ASSISTANT_NAME_LIMIT ||
       typeof input.description !== "string" || input.description.length > ASSISTANT_DESCRIPTION_LIMIT ||
       typeof input.instructions !== "string" || input.instructions.length > ASSISTANT_INSTRUCTIONS_LIMIT ||
-      (input.emoji !== undefined && (typeof input.emoji !== "string" || !(ASSISTANT_EMOJIS as readonly string[]).includes(input.emoji))))
+      (input.avatarId !== undefined && !isAssistantAvatarId(input.avatarId)))
     throw new AssistantError("Invalid assistant form.", 422);
-  return { name: input.name, description: input.description, instructions: input.instructions, ...(input.emoji === undefined ? {} : { emoji: input.emoji as string }) };
+  return { name: input.name, description: input.description, instructions: input.instructions, ...(input.avatarId === undefined ? {} : { avatarId: input.avatarId }) };
 }
 export async function requireAssistant(tx: Tx, id: string, includeDeleting = false): Promise<AssistantRecord> {
   const item = (await tx.doc(AssistantDefinitions)).items.find(item => item.id === id);
@@ -46,9 +46,9 @@ export async function requireAssistant(tx: Tx, id: string, includeDeleting = fal
   return item;
 }
 export function assistantSummary(item: AssistantRecord): AssistantSummary {
-  return { id: item.id, name: item.name, description: item.description, ...(item.emoji === undefined ? {} : { emoji: item.emoji }) };
+  return { id: item.id, name: item.name, description: item.description, avatarId: item.avatarId ?? DEFAULT_ASSISTANT_AVATAR };
 }
-type AssistantPatch = Partial<Omit<AssistantDraft, "emoji">> & { emoji?: string | null };
+type AssistantPatch = Partial<AssistantDraft>;
 
 /** Product directory and native conversation lifecycle. */
 export class Assistants {
@@ -61,6 +61,7 @@ export class Assistants {
     private readonly database: SqliteDatabase,
     private readonly session: (id: ConversationId, allowDeleting: boolean) => Promise<{ remove(operation: () => Promise<void>): Promise<void> }>,
     private readonly forget: (id: ConversationId) => Promise<void>,
+    private readonly finishTaskDeletions: () => Promise<void>,
   ) {}
   async list(): Promise<AssistantListItem[]> {
     return this.harness.commit(async tx => {
@@ -80,7 +81,8 @@ export class Assistants {
     return this.harness.commit(async tx => {
       const item = await requireAssistant(tx, id, true);
       const agent = await tx.doc(AgentDoc, item.conversationId as ConversationId);
-      return { ...assistantSummary(item), instructions: agent.instructions ?? "", telegramBotBound: !!item.telegramBotToken };
+      return { ...assistantSummary(item), instructions: agent.instructions ?? "", telegramBotBound: !!item.telegramBotToken,
+        taskCount: (await tx.doc(TaskDefinitions, ROOT_CONVERSATION_ID)).tasks.filter(task => task.ownerConversationId === item.conversationId).length };
     }, ctx);
   }
   async create(requestId: string, input: unknown): Promise<AssistantDetail> {
@@ -97,7 +99,7 @@ export class Assistants {
       }
       const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
       await configure(tx, conversation.id, { cwd: this.workspace, model: root.model, thinkingLevel: root.thinkingLevel, ...assistantScope(root), instructions: draft.instructions });
-      const item: AssistantRecord = { id: randomUUID(), name: draft.name, description: draft.description, ...(draft.emoji === undefined ? {} : { emoji: draft.emoji }), conversationId: Number(conversation.id) };
+      const item: AssistantRecord = { id: randomUUID(), name: draft.name, description: draft.description, avatarId: draft.avatarId ?? DEFAULT_ASSISTANT_AVATAR, conversationId: Number(conversation.id) };
       ensureAgentMemory(this.workspace, item.id);
       await setAgentResources(tx, conversation.id, workspaceAgentResources(this.workspace, item.id));
       (await tx.doc(AssistantDefinitions)).items.push(item);
@@ -111,7 +113,7 @@ export class Assistants {
   }
   async update(id: string, input: unknown, telegramBotToken?: string): Promise<AssistantDetail> {
     const draft = validateAssistantDraft(input);
-    return this.patch(id, { ...draft, emoji: draft.emoji ?? null }, telegramBotToken);
+    return this.patch(id, draft, telegramBotToken);
   }
   patch(id: string, patch: AssistantPatch, telegramBotToken?: string): Promise<AssistantDetail> {
     if (!Object.keys(patch).length) throw new AssistantError("Provide at least one setting to update.", 422);
@@ -120,9 +122,9 @@ export class Assistants {
       const conversationId = item.conversationId as ConversationId;
       const previous = (await tx.doc(AgentDoc, conversationId)).instructions ?? "";
       const draft = validateAssistantDraft({ name: patch.name ?? item.name, description: patch.description ?? item.description,
-        instructions: patch.instructions ?? previous, emoji: patch.emoji === null ? undefined : patch.emoji ?? item.emoji });
+        instructions: patch.instructions ?? previous, avatarId: patch.avatarId ?? item.avatarId });
       item.name = draft.name; item.description = draft.description;
-      if (draft.emoji === undefined) delete item.emoji; else item.emoji = draft.emoji;
+      if (draft.avatarId !== undefined) item.avatarId = draft.avatarId;
       if (previous !== draft.instructions) await configure(tx, conversationId, { instructions: draft.instructions });
       if (telegramBotToken !== undefined) {
         if (telegramBotToken) item.telegramBotToken = telegramBotToken; else delete item.telegramBotToken;
@@ -141,7 +143,6 @@ export class Assistants {
         const item = await requireAssistant(tx, id, true);
         item.deleting = true;
         delete item.telegramBotToken;
-        await archiveTasksForOwner(tx, conversationId, Date.now());
       }, ctx);
       try {
         const purge = async () => { await this.maintenance.eraseAssistant(this.harness, conversationId); };
@@ -149,6 +150,8 @@ export class Assistants {
       } finally {
         await this.forget(conversationId);
       }
+      await this.harness.commit(tx => stageTasksForDeletedOwner(tx, conversationId), ctx);
+      await this.finishTaskDeletions();
       await this.maintenance.compact(this.harness);
       await this.harness.commit(async tx => {
         const directory = await tx.doc(AssistantDefinitions);

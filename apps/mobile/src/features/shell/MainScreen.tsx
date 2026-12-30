@@ -15,16 +15,13 @@ import { useReplySound } from "../chat/reply-sound";
 import { ArtifactsTab } from "../artifacts/ArtifactsScreen";
 import { ArtifactPreviewPanel } from "../artifacts/ArtifactPreviewPanel";
 import type { ArtifactEntry } from "../../../../../shared/artifacts";
-import { PostsTab } from "../posts/PostsScreen";
-import { PostPreviewPanel } from "../posts/PostPreviewPanel";
-import type { PostSummary } from "../../../../../shared/posts";
 import { TasksTab } from "../tasks/TasksScreen";
 import { ContentPreviewPanel } from "../../components/ContentPreviewPanel";
 import { TaskExecutionPreviewPanel, type TaskExecutionPreviewTarget } from "../tasks/TaskExecutionPreviewPanel";
 import { DesktopSidebar, NavigationDrawer } from "./NavigationDrawer";
 import type { SideChatActions } from "./SideChatList";
 import { AssistantEditor, useAssistants, type AssistantActions } from "./Assistants";
-import { assistantId, assistantKey } from "../../../../../shared/assistants";
+import { MAIN_ASSISTANT, assistantId, assistantKey } from "../../../../../shared/assistants";
 import { SettingsSheet } from "../settings/SettingsSheet";
 import type { FeedbackTone, FeedbackToastMessage } from "../../components/FeedbackToast";
 import { errorMessage } from "../../api/errors";
@@ -44,10 +41,6 @@ export function MainScreen() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [artifactPreview, setArtifactPreview] = useState<ArtifactEntry>();
   const [attachmentPreview, setAttachmentPreview] = useState<MessageAttachment>();
-  const [postPreview, setPostPreview] = useState<PostSummary>();
-  const onPostDeleted = useCallback((id: string) => {
-    setPostPreview(current => current?.id === id ? undefined : current);
-  }, []);
   const [taskPromptPreview, setTaskPromptPreview] = useState<string>();
   const [executionPreview, setExecutionPreview] = useState<TaskExecutionPreviewTarget>();
   const [toastMessage, setToastMessage] = useState<FeedbackToastMessage>();
@@ -122,7 +115,6 @@ export function MainScreen() {
     Keyboard.dismiss();
     setAttachmentPreview(undefined);
     setArtifactPreview(undefined);
-    setPostPreview(undefined);
     setTaskPromptPreview(undefined);
     setExecutionPreview(undefined);
     setTab(value);
@@ -136,7 +128,6 @@ export function MainScreen() {
     Keyboard.dismiss();
     setAttachmentPreview(undefined);
     setArtifactPreview(undefined);
-    setPostPreview(undefined);
     setTaskPromptPreview(undefined);
     setExecutionPreview(undefined);
     setVisited((current) =>
@@ -169,7 +160,7 @@ export function MainScreen() {
         setVisited(current => current.filter(value => value !== id));
       }
     } catch (cause) {
-      showToast(errorMessage(cause, t("posts.deleteUnconfirmed"), t));
+      showToast(errorMessage(cause, t("side.deleteFailed"), t));
       void sides.refresh();
     } finally {
       setDeletingSideChatId(undefined);
@@ -219,6 +210,8 @@ export function MainScreen() {
     onDeleteSideChat: removeChat,
     onOpenSettings: () => { clearFocusRequest(); setSettingsOpen(true); },
   };
+  const currentAssistantId = tab === "Chat" ? assistantId(selectedId) : undefined;
+  const chatIdentity = (currentAssistantId && assistants.items.find(item => item.id === currentAssistantId)) || MAIN_ASSISTANT;
   return (
     <AppShell
       wide={wideShell}
@@ -248,7 +241,6 @@ export function MainScreen() {
           />
           {editingAssistant && <AssistantEditor key={editingAssistant} id={editingAssistant} onClose={() => setEditingAssistant(undefined)} onSaved={a => { setEditingAssistant(undefined); void assistants.refresh(); selectChat(assistantKey(a.id)); }} onDeleted={id => { const key = assistantKey(id); clearUnread(key); setEditingAssistant(undefined); setSelectedId(current => current === key ? undefined : current); setVisited(current => current.filter(value => value !== key)); void assistants.refresh(); }} />}
           <AttachmentPreviewPanel file={attachmentPreview} onClose={() => setAttachmentPreview(undefined)} />
-          <PostPreviewPanel post={postPreview} onClose={() => setPostPreview(undefined)} />
           <ContentPreviewPanel open={taskPromptPreview !== undefined} title={t("tasks.prompt")}
             closeLabel={t("tasks.closePrompt")} onClose={() => setTaskPromptPreview(undefined)}
             content={taskPromptPreview ?? ""} format="markdown" testID="task-prompt-preview-panel" />
@@ -259,7 +251,7 @@ export function MainScreen() {
           />
         </>
       }
-      identity={tab === "Chat" && assistantId(selectedId) !== undefined ? assistants.items.find(item => item.id === assistantId(selectedId)) : undefined}
+      identity={chatIdentity}
       status={chat?.status ?? ""}
       footerHeight={footerHeight}
       onHeaderHeightChange={(value) => {
@@ -273,6 +265,7 @@ export function MainScreen() {
         tab === "Chat" && chat ? (
           <ChatComposer
             key={activeId ?? "main"}
+            recipientName={chatIdentity.name}
             focusRequested={!!focusRequest && focusRequest.id === activeId}
             onFocusRequestHandled={clearFocusRequest}
             draft={chat.draft}
@@ -297,8 +290,6 @@ export function MainScreen() {
         topInset={headerHeight + MESSAGE_GAP}
         bottomInset={bottomSafeInset + MESSAGE_GAP}
         onArtifactPreview={setArtifactPreview}
-        onPostPreview={setPostPreview}
-        onPostDeleted={onPostDeleted}
         onTaskPromptPreview={setTaskPromptPreview}
         onExecutionPreview={setExecutionPreview}
         onToast={showToast}
@@ -360,8 +351,6 @@ function TabPanels({
   topInset,
   bottomInset,
   onArtifactPreview,
-  onPostPreview,
-  onPostDeleted,
   onTaskPromptPreview,
   onExecutionPreview,
   onToast,
@@ -371,16 +360,12 @@ function TabPanels({
   topInset: number;
   bottomInset: number;
   onArtifactPreview: (file: ArtifactEntry) => void;
-  onPostPreview: (post: PostSummary) => void;
-  onPostDeleted: (id: string) => void;
   onTaskPromptPreview: (prompt: string) => void;
   onExecutionPreview: (target: TaskExecutionPreviewTarget) => void;
   onToast: (message: string, tone?: FeedbackTone) => void;
 }) {
   const layout = { topInset, bottomInset, onToast };
   return <>
-    {visited.includes("Posts") && <PostsTab {...layout} visible={tab === "Posts"} onPreview={onPostPreview}
-      onDeleted={onPostDeleted} />}
     {visited.includes("Artifacts") && <ArtifactsTab {...layout} visible={tab === "Artifacts"} onPreview={onArtifactPreview} />}
     {visited.includes("Tasks") && <TasksTab {...layout} visible={tab === "Tasks"} onPreviewPrompt={onTaskPromptPreview} onPreviewExecution={onExecutionPreview} />}
   </>;

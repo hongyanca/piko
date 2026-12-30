@@ -5,7 +5,7 @@ import type { PeerConfig } from "../channels/peers/config";
 import { PeerAlreadyAccepted } from "./peer-admission";
 import { ASSISTANT_DELEGATION_REQUEST_PREFIX } from "./input-origin";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { clampThinkingLevel, getSupportedThinkingLevels, type ModelThinkingLevel, type Models } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels, type ModelThinkingLevel, type Models } from "@earendil-works/pi-ai";
 import {
   createRegistry,
   ROOT_CONVERSATION_ID,
@@ -14,7 +14,8 @@ import {
   type Storage,
 } from "@earendil-works/pi-durable";
 import type { WorkspacePaths } from "../workspace";
-import type { RuntimeSelection } from "../../shared/runtime";
+import { compatibleThinking } from "../../shared/thinking";
+import type { ModelSelection, RuntimeSelection } from "../../shared/runtime";
 import type { AssistantSubagentsRuntime, AppRuntime } from "./types";
 import { ModelConfigurationError, RuntimeBusyError } from "./types";
 import { DurableChatSession } from "./conversation-session";
@@ -53,11 +54,7 @@ import { settingsSnapshot } from "./settings";
 import { assistantModelSettings, readAssistantModelPatch } from "./assistant-models";
 import { ModelSettingsStore, SettingsValidationError } from "../settings/configuration";
 import type { SaveModelSettings } from "../../shared/settings";
-import type { ModelSelection } from "../../shared/runtime";
 import type { ModelProfile } from "../config/schema";
-import { createPostsExtension } from "./posts/generation";
-import { createPostTools } from "./posts/tools";
-import { PostsService } from "./posts/service";
 import { StorageRetentionService } from "./storage-retention";
 import { AttachmentStore } from "../attachments/store";
 import { createSentAttachmentTools } from "./sent-attachments";
@@ -81,7 +78,6 @@ class PikoRuntime {
   private readonly settingsStore: ModelSettingsStore;
   private searchConfigured = false;
   private tasks!: DurableAssistantTasks;
-  private posts!: PostsService;
   private memoryTask!: ReturnType<typeof createMemoryCurationExtension>["task"];
   private readonly memorySessions = new Map<ConversationId, DurableChatSession>();
   private wiki?: WikiCurationService;
@@ -141,10 +137,6 @@ class PikoRuntime {
       mainAgent: () => this.main.native.agent(ctx), background, coding });
     const web = createWebTools(env, { settings: settings.tools });
     const sessionSearch = createSessionSearchTools(() => this.storage);
-    const postTools = createPostTools();
-    const postResearchTools = createPostTools({ includeSearch: false, recentOnlyRead: true });
-    const posts = createPostsExtension({ workspace: this.paths.workspace,
-      background, web: web.extension, history: sessionSearch, posts: postResearchTools });
     this.searchConfigured = web.searchConfigured;
     const registry = createRegistry();
     for (const extension of [
@@ -161,8 +153,6 @@ class PikoRuntime {
       wiki.extension,
       sessionSearch,
       createSentAttachmentTools(new AttachmentStore(join(this.paths.state, "attachments"))),
-      postTools,
-      posts.extension,
     ])
       registry.install(extension);
     this.mcp = new McpManager(readMcpConfig(this.paths.home), env, this.paths.workspace, registry);
@@ -198,12 +188,11 @@ class PikoRuntime {
           this.sessions.delete(id);
           this.memorySessions.delete(id);
         }
-      });
+      }, () => this.tasks.recoverDeletions());
     try {
       this.notices = new ConversationNotices(harness, this.events.publish);
       await this.notices.start();
       this.main = await this.session();
-      this.posts = new PostsService(harness, posts.task, background, opened.maintenance, () => this.main.refreshObservation());
       this.tasks = new DurableAssistantTasks(
         harness,
         this.paths.workspace,
@@ -221,7 +210,6 @@ class PikoRuntime {
       await this.tasks.recoverDeletions();
       harness.resume();
       await this.assistants.recoverDeletions();
-      this.posts.start();
       this.tasks.start();
       const activeAssistants = await harness.commit(async tx => (await tx.doc(AssistantDefinitions)).items.filter(item => !item.deleting).map(item => item.conversationId as ConversationId), ctx);
       for (const id of activeAssistants) {
@@ -332,9 +320,6 @@ class PikoRuntime {
   tasksService() {
     return this.tasks;
   }
-  postsService() {
-    return this.posts;
-  }
   subagentsService(conversationId?: string): AssistantSubagentsRuntime {
     const owner = conversationId === undefined ? ROOT_CONVERSATION_ID : Number(conversationId) as ConversationId;
     return {
@@ -368,6 +353,11 @@ class PikoRuntime {
       else if (patch.model) item.model = patch.model;
       if (patch.thinking === null) delete item.thinking;
       else if (patch.thinking !== undefined) item.thinking = patch.thinking;
+      if (item.thinking !== undefined && (patch.model !== undefined || patch.thinking !== undefined)) {
+        const identity = item.model ?? this.config.main;
+        const model = identity && this.config.models.getModel(identity.provider, identity.model);
+        if (model) item.thinking = compatibleThinking(getSupportedThinkingLevels(model), item.thinking);
+      }
     }, ctx);
     const result = await this.assistantModelSettings(id);
     const session = await this.assistantSession(id);
@@ -389,7 +379,16 @@ class PikoRuntime {
     if (!getSupportedThinkingLevels(model).includes(thinking as ModelThinkingLevel))
       throw new SettingsValidationError(`模型 ${selection.provider}/${selection.model} 不支持思考强度 ${thinking}。`);
   }
-  async saveModelSettings(draft: SaveModelSettings) {
+  async saveModelSettings(request: SaveModelSettings) {
+    const normalize = (selection: ModelSelection): ModelSelection => {
+      const model = this.config.models.getModel(selection.provider, selection.model);
+      return model ? { ...selection, thinking: compatibleThinking(getSupportedThinkingLevels(model), selection.thinking) } : selection;
+    };
+    const mainModel = request.mainModel && normalize(request.mainModel);
+    const backgroundModel = request.backgroundModel && normalize(request.backgroundModel);
+    const backgroundThinking = !backgroundModel && mainModel && request.backgroundThinking !== null
+      ? normalize({ ...mainModel, thinking: request.backgroundThinking }).thinking ?? null : null;
+    const draft: SaveModelSettings = { ...request, mainModel, backgroundModel, backgroundThinking };
     const previous = await this.settingsStore.snapshot();
     const mainChanged = JSON.stringify(previous.mainModel) !== JSON.stringify(draft.mainModel);
     await this.settingsStore.save(draft, async candidate => {
@@ -442,15 +441,13 @@ class PikoRuntime {
       : current && { provider: current.provider, model: current.model, thinking: selection.thinking };
     if (!requested) throw new SettingsValidationError("尚未选择默认模型，请从设置中选择模型后再调整思考强度。");
     const model = await requireAvailableModel(this.config.models, requested);
-    const thinking = requested.thinking ?? clampThinkingLevel(model, current?.thinking ?? "off");
+    const thinking = requested.thinking ?? current?.thinking ?? "off";
     const snapshot = await this.settingsStore.snapshot();
     await this.saveModelSettings({
       baseRevision: snapshot.revision,
       mainModel: { provider: model.provider, model: model.id, thinking },
       backgroundModel: snapshot.backgroundModel,
-      backgroundThinking: snapshot.backgroundThinking &&
-        getSupportedThinkingLevels(model).includes(snapshot.backgroundThinking as ModelThinkingLevel)
-        ? snapshot.backgroundThinking : null,
+      backgroundThinking: snapshot.backgroundThinking,
     });
   }
   close(): Promise<void> {
@@ -461,7 +458,6 @@ class PikoRuntime {
       await this.wiki?.close();
       try {
         await this.retention?.close();
-        await this.posts?.close();
         await this.sideChats?.close();
         await this.assistants?.close();
         this.notices?.close();
@@ -511,7 +507,6 @@ export function createPiRuntime(
     peerMessaging: { contacts: async () => (await get()).peerContacts(), receive: async message => (await get()).receivePeerMessage(message) },
     appEvents: async () => (await get()).events,
     tasks: async () => (await get()).tasksService(),
-    posts: async () => (await get()).postsService(),
     subagents: async conversationId => (await get()).subagentsService(conversationId),
     skill: async name => (await get()).skill(name),
     assistants: {
