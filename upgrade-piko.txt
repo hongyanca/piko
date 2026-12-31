@@ -1,0 +1,12 @@
+cd "$HOME/piko"
+
+git pull
+
+bun install --frozen-lockfile
+bun install --cwd apps/mobile --frozen-lockfile
+
+bun run build:web
+
+bun run migrate:assistants --home "$HOME/.piko"
+
+bun run migrate:assistants --home "$HOME/.piko" --apply
